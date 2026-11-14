@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.pyc
+boxocr_bale.db
+config.py
+env.
