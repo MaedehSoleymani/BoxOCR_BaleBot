@@ -4,13 +4,28 @@ from balethon import Client
 from balethon.conditions import private, at_state
 from balethon.objects import InlineKeyboard, InlineKeyboardButton
 
-from config import TOKEN, WEBSITE_URL
-from database import init_db, get_remaining_pages
+from config import (
+    TOKEN,
+    WEBSITE_URL,
+    MAX_FILE_SIZE,
+    MAX_PDF_PAGES
+)
+
+from database import (
+    init_db,
+    get_remaining_pages,
+    consume_pages
+)
+
+from ocr import (
+    get_pdf_page_count,
+    download_bale_file,
+    process_ocr,
+    BoxOCRError
+)
 
 
 bot = Client(TOKEN)
-
-MAX_FILE_SIZE = 10 * 1024 * 1024
 
 WAITING_FOR_IMAGE = "WAITING_FOR_IMAGE"
 WAITING_FOR_PDF = "WAITING_FOR_PDF"
@@ -56,6 +71,7 @@ def clear_user_state(user):
         user.del_state()
     except KeyError:
         pass
+
 
 async def show_main_menu(message, user):
     clear_user_state(user)
@@ -130,7 +146,8 @@ async def show_help(message):
         "۳. متن استخراج‌شده رو در بله دریافت کن.\n\n"
         "🎁 هر کاربر ۵ صفحه اعتبار رایگان داره.\n"
         "هر تصویر یک صفحه و هر صفحه PDF یک صفحه محاسبه می‌شه.\n\n"
-        "حداکثر حجم فایل: ۱۰ مگابایت",
+        "حداکثر حجم فایل: ۱۰ مگابایت\n"
+        f"حداکثر صفحات PDF: {MAX_PDF_PAGES}",
         reply_markup=back_button()
     )
 
@@ -188,16 +205,6 @@ async def callback_handler(callback_query):
 
 # File helpers
 
-def get_media_size(media):
-    if isinstance(media, (list, tuple)):
-        media = max(
-            media,
-            key=lambda item: getattr(item, "file_size", 0) or 0
-        )
-
-    return getattr(media, "file_size", 0) or 0
-
-
 def get_photo(message):
     return getattr(message, "photo", None)
 
@@ -206,31 +213,146 @@ def get_document(message):
     return getattr(message, "document", None)
 
 
-# Image handlers
+def get_best_photo(photo):
+    if not photo:
+        return None
+
+    return max(
+        photo,
+        key=lambda item: (
+            getattr(item, "file_size", None)
+            or getattr(item, "size", 0)
+            or 0
+        )
+    )
+
+
+def get_media_size(media):
+    return (
+        getattr(media, "file_size", None)
+        or getattr(media, "size", 0)
+        or 0
+    )
+
+
+def get_file_id(media):
+    return (
+        getattr(media, "file_id", None)
+        or getattr(media, "id", None)
+    )
+
+
+async def send_ocr_result(message, user, text, page_count):
+    if not text or not text.strip():
+        await message.reply(
+            "⚠️ پردازش فایل انجام شد، اما متنی از آن استخراج نشد."
+        )
+        return
+
+    # Deduct quota only after successful OCR
+    consumed = await consume_pages(user.id, page_count)
+
+    if not consumed:
+        await message.reply(
+            "⚠️ فایل پردازش شد، اما اعتبار رایگان شما در همین زمان "
+            "توسط درخواست دیگری مصرف شده است.\n"
+            "برای ادامه استفاده به وب‌سایت مراجعه کن."
+        )
+        return
+
+    remaining = await get_remaining_pages(user.id)
+
+    if len(text) <= 3500:
+        await message.reply(
+            "✅ متن با موفقیت استخراج شد:\n\n"
+            f"{text}\n\n"
+            f"🎁 اعتبار باقی‌مانده: {remaining} صفحه"
+        )
+    else:
+        file_data = text.encode("utf-8")
+
+        await bot.send_document(
+            user.id,
+            file_data,
+            caption=(
+                "✅ متن با موفقیت استخراج شد.\n"
+                f"📄 تعداد صفحات پردازش‌شده: {page_count}\n"
+                f"🎁 اعتبار باقی‌مانده: {remaining} صفحه"
+            )
+        )
+
+
+async def handle_ocr_error(message, error):
+    if error.status_code == 401:
+        text = "❌ کلید اتصال OCR معتبر نیست. لطفاً با پشتیبانی تماس بگیر."
+
+    elif error.status_code == 402:
+        text = "❌ اعتبار پردازش سرویس BoxOCR کافی نیست. لطفاً با پشتیبانی تماس بگیر."
+
+    elif error.status_code == 403:
+        text = "❌ دسترسی سرویس OCR محدود شده است. لطفاً با پشتیبانی تماس بگیر."
+
+    elif error.status_code == 429:
+        text = "⏳ تعداد درخواست‌ها زیاد است. لطفاً کمی بعد دوباره تلاش کن."
+
+    elif error.status_code and error.status_code >= 500:
+        text = "❌ سرویس OCR موقتاً با مشکل مواجه شده است. بعداً دوباره تلاش کن."
+
+    elif str(error) == "processing_timeout":
+        text = "⏳ پردازش فایل بیش از حد طول کشید. لطفاً بعداً دوباره تلاش کن."
+
+    elif str(error) == "network_error":
+        text = "❌ ارتباط با سرویس OCR برقرار نشد. لطفاً دوباره تلاش کن."
+
+    elif str(error) == "missing_api_key":
+        text = "❌ تنظیمات اتصال OCR انجام نشده است. لطفاً با پشتیبانی تماس بگیر."
+
+    else:
+        text = "❌ در پردازش فایل مشکلی پیش آمد. لطفاً فایل دیگری امتحان کن."
+
+    await message.reply(text)
+
+    print(
+        "OCR Error:",
+        str(error),
+        "Status:",
+        error.status_code,
+        "Code:",
+        error.code
+    )
+
+
+# Image handler
 
 @bot.on_message(at_state(WAITING_FOR_IMAGE))
 async def receive_image_handler(message):
+    user = message.author
     photo = get_photo(message)
     document = get_document(message)
 
-    # Image sent as a photo
+    media = None
+    filename = None
+    mime_type = None
 
     if photo:
-        file_size = get_media_size(photo)
-
-    # Image sent as a document
+        media = get_best_photo(photo)
+        filename = "image.jpg"
+        mime_type = "image/jpeg"
 
     elif document:
-        if getattr(document, "mime_type", None) not in (
-            "image/jpeg",
-            "image/png"
-        ):
+        mime_type = getattr(document, "mime_type", None)
+
+        if mime_type not in ("image/jpeg", "image/png"):
             await message.reply(
                 "❌ لطفاً فقط تصویر JPG یا PNG ارسال کن."
             )
             return
 
-        file_size = get_media_size(document)
+        media = document
+        filename = (
+            getattr(document, "name", None)
+            or "image"
+        )
 
     else:
         await message.reply(
@@ -238,35 +360,64 @@ async def receive_image_handler(message):
         )
         return
 
+    file_size = get_media_size(media)
+
     if file_size > MAX_FILE_SIZE:
         await message.reply(
             "❌ حجم تصویر نباید بیشتر از ۱۰ مگابایت باشد."
         )
         return
 
-    remaining = await get_remaining_pages(message.author.id)
+    remaining = await get_remaining_pages(user.id)
 
-    if remaining <= 0:
+    if remaining < 1:
         await message.reply(
             f"🎁 اعتبار رایگان شما تمام شده است.\n{WEBSITE_URL}",
             reply_markup=website_menu()
         )
-        message.author.del_state()
+        clear_user_state(user)
         return
 
-    await message.reply(
-        "✅ تصویر دریافت شد و بررسی اولیه آن موفق بود.\n\n"
-        "⚠️ سرویس OCR هنوز به ربات متصل نشده است؛ "
-        "بنابراین فعلاً متنی استخراج نمی‌شود و از سهمیه شما چیزی کم نشده است."
-    )
+    file_id = get_file_id(media)
 
-    message.author.del_state()
+    if not file_id:
+        await message.reply(
+            "❌ دریافت شناسه فایل با مشکل مواجه شد."
+        )
+        return
+
+    await message.reply("⏳ تصویر دریافت شد؛ در حال استخراج متن...")
+
+    try:
+        file_data = await download_bale_file(bot, file_id)
+
+        text = await process_ocr(
+            file_data=file_data,
+            filename=filename,
+            mime_type=mime_type,
+            idempotency_key=f"bale-{user.id}-{message.id}"
+        )
+
+        await send_ocr_result(message, user, text, 1)
+
+    except BoxOCRError as error:
+        await handle_ocr_error(message, error)
+
+    except Exception as error:
+        print("Unexpected image error:", repr(error))
+        await message.reply(
+            "❌ هنگام پردازش تصویر خطای غیرمنتظره‌ای رخ داد."
+        )
+
+    finally:
+        clear_user_state(user)
 
 
-# PDF handlers
+# PDF handler
 
 @bot.on_message(at_state(WAITING_FOR_PDF))
 async def receive_pdf_handler(message):
+    user = message.author
     document = get_document(message)
 
     if not document:
@@ -289,23 +440,88 @@ async def receive_pdf_handler(message):
         )
         return
 
-    remaining = await get_remaining_pages(message.author.id)
+    file_id = get_file_id(document)
+
+    if not file_id:
+        await message.reply(
+            "❌ دریافت شناسه فایل با مشکل مواجه شد."
+        )
+        return
+
+    remaining = await get_remaining_pages(user.id)
 
     if remaining <= 0:
         await message.reply(
             f"🎁 اعتبار رایگان شما تمام شده است.\n{WEBSITE_URL}",
             reply_markup=website_menu()
         )
-        message.author.del_state()
+        clear_user_state(user)
         return
 
-    await message.reply(
-        "✅ فایل PDF دریافت شد و بررسی اولیه آن موفق بود.\n\n"
-        "⚠️ سرویس OCR هنوز به ربات متصل نشده است؛ "
-        "بنابراین فعلاً متنی استخراج نمی‌شود و از سهمیه شما چیزی کم نشده است."
-    )
+    await message.reply("⏳ فایل دریافت شد؛ در حال بررسی و استخراج متن...")
 
-    message.author.del_state()
+    try:
+        file_data = await download_bale_file(bot, file_id)
+
+        try:
+            page_count = get_pdf_page_count(file_data)
+        except Exception as error:
+            print("PDF validation error:", repr(error))
+            await message.reply(
+                "❌ فایل PDF خراب، رمزگذاری‌شده یا غیرقابل‌خواندن است."
+            )
+            return
+
+        if page_count < 1:
+            await message.reply(
+                "❌ فایل PDF هیچ صفحه‌ای ندارد."
+            )
+            return
+
+        if page_count > MAX_PDF_PAGES:
+            await message.reply(
+                f"❌ حداکثر تعداد صفحات مجاز PDF برابر "
+                f"{MAX_PDF_PAGES} صفحه است."
+            )
+            return
+
+        if page_count > remaining:
+            await message.reply(
+                f"❌ تعداد صفحات فایل {page_count} صفحه است، "
+                f"اما فقط {remaining} صفحه اعتبار داری."
+            )
+            return
+
+        filename = (
+            getattr(document, "name", None)
+            or "document.pdf"
+        )
+
+        text = await process_ocr(
+            file_data=file_data,
+            filename=filename,
+            mime_type="application/pdf",
+            idempotency_key=f"bale-{user.id}-{message.id}"
+        )
+
+        await send_ocr_result(
+            message,
+            user,
+            text,
+            page_count
+        )
+
+    except BoxOCRError as error:
+        await handle_ocr_error(message, error)
+
+    except Exception as error:
+        print("Unexpected PDF error:", repr(error))
+        await message.reply(
+            "❌ هنگام پردازش PDF خطای غیرمنتظره‌ای رخ داد."
+        )
+
+    finally:
+        clear_user_state(user)
 
 
 # Main
@@ -313,6 +529,13 @@ async def receive_pdf_handler(message):
 async def main():
     if not TOKEN or TOKEN == "YOUR_TOKEN":
         raise ValueError("توکن ربات را در config.py وارد کن.")
+
+    from config import BALE_OCR_API_KEY
+
+    if not BALE_OCR_API_KEY:
+        raise ValueError(
+            "متغیر محیطی BALE_OCR_API_KEY تنظیم نشده است."
+        )
 
     await init_db()
 
